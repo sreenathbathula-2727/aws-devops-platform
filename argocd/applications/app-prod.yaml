@@ -1,0 +1,47 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: app-prod
+  namespace: argocd
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+  annotations:
+    notifications.argoproj.io/subscribe.on-deployed.slack: devops-deployments
+    notifications.argoproj.io/subscribe.on-sync-failed.slack: devops-alerts
+    notifications.argoproj.io/subscribe.on-health-degraded.pagerduty: ""
+  labels:
+    environment: prod
+    project: aws-devops-platform
+spec:
+  project: devops-platform
+  source:
+    repoURL: https://github.com/SreenathBathula/aws-devops-platform.git
+    targetRevision: main
+    path: helm-charts/app
+    helm:
+      releaseName: app
+      valueFiles:
+        - values.yaml
+        - values-prod.yaml
+  destination:
+    server: https://prod-eks-cluster.example.com
+    namespace: app
+  syncPolicy:
+    # Manual sync for production — requires explicit approval
+    automated: null
+    syncOptions:
+      - CreateNamespace=true
+      - PrunePropagationPolicy=foreground
+      - RespectIgnoreDifferences=true
+    retry:
+      limit: 3
+      backoff:
+        duration: 10s
+        factor: 2
+        maxDuration: 5m
+  ignoreDifferences:
+    - group: apps
+      kind: Deployment
+      jsonPointers:
+        - /spec/replicas  # Managed by HPA
+  revisionHistoryLimit: 20

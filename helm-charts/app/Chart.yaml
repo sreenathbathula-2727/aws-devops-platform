@@ -1,0 +1,27 @@
+apiVersion: v2
+name: app
+description: Standardized microservice Helm chart for AWS DevOps Platform
+type: application
+version: 0.3.1
+appVersion: "1.0.0"
+keywords:
+  - microservice
+  - kubernetes
+  - aws
+  - eks
+home: https://github.com/SreenathBathula/aws-devops-platform
+sources:
+  - https://github.com/SreenathBathula/aws-devops-platform
+maintainers:
+  - name: Sreenath Bathula
+    email: sreenathbathula7@gmail.com
+    url: https://linkedin.com/in/sreenathbathula
+annotations:
+  artifacthub.io/license: MIT
+  artifacthub.io/changes: |
+    - kind: added
+      description: "Canary deployment support"
+    - kind: added
+      description: "Network policy templates"
+    - kind: fixed
+      description: "HPA memory metric configuration"

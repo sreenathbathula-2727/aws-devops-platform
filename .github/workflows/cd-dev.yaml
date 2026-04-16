@@ -1,0 +1,186 @@
+name: CD - Deploy to Dev
+
+on:
+  push:
+    branches: [develop]
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: "Docker image tag to deploy"
+        required: false
+        default: "latest"
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: us-east-1
+  EKS_CLUSTER: aws-devops-platform-dev
+  NAMESPACE: app
+  HELM_RELEASE: app
+  ECR_REPOSITORY: aws-devops-platform/app
+
+jobs:
+  terraform-plan:
+    name: Terraform Plan (Dev)
+    runs-on: ubuntu-latest
+    outputs:
+      tf-changes: ${{ steps.plan.outputs.exitcode }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.6.6
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/github-actions-terraform-dev
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Terraform Init
+        working-directory: terraform/environments/dev
+        run: terraform init
+
+      - name: Terraform Plan
+        id: plan
+        working-directory: terraform/environments/dev
+        run: |
+          terraform plan -detailed-exitcode -out=tfplan -var-file=terraform.tfvars \
+            -var="image_tag=${{ github.event.inputs.image_tag || github.sha }}" \
+            2>&1 | tee plan-output.txt
+          echo "exitcode=${PIPESTATUS[0]}" >> $GITHUB_OUTPUT
+
+  terraform-apply:
+    name: Terraform Apply (Dev)
+    runs-on: ubuntu-latest
+    needs: terraform-plan
+    if: needs.terraform-plan.outputs.tf-changes != '0'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.6.6
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/github-actions-terraform-dev
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Terraform Init
+        working-directory: terraform/environments/dev
+        run: terraform init
+
+      - name: Terraform Apply
+        working-directory: terraform/environments/dev
+        run: terraform apply -auto-approve -var-file=terraform.tfvars
+
+  helm-deploy:
+    name: Helm Deploy to Dev EKS
+    runs-on: ubuntu-latest
+    needs: terraform-apply
+    if: always() && (needs.terraform-apply.result == 'success' || needs.terraform-apply.result == 'skipped')
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/github-actions-eks-dev
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Update kubeconfig
+        run: aws eks update-kubeconfig --name ${{ env.EKS_CLUSTER }} --region ${{ env.AWS_REGION }}
+
+      - name: Login to ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Get Image Tag
+        id: image
+        run: |
+          TAG="${{ github.event.inputs.image_tag || github.sha }}"
+          echo "tag=${TAG:0:7}" >> $GITHUB_OUTPUT
+          echo "uri=${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${TAG:0:7}" >> $GITHUB_OUTPUT
+
+      - name: Helm Upgrade/Install
+        run: |
+          helm upgrade --install ${{ env.HELM_RELEASE }} helm-charts/app/ \
+            --namespace ${{ env.NAMESPACE }} \
+            --create-namespace \
+            --values helm-charts/app/values.yaml \
+            --set image.repository=${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }} \
+            --set image.tag=${{ steps.image.outputs.tag }} \
+            --set environment=dev \
+            --set replicaCount=1 \
+            --atomic \
+            --wait \
+            --timeout 5m \
+            --history-max 10
+
+      - name: Verify Deployment
+        run: |
+          kubectl rollout status deployment/${{ env.HELM_RELEASE }} -n ${{ env.NAMESPACE }} --timeout=3m
+          kubectl get pods -n ${{ env.NAMESPACE }} -l app.kubernetes.io/name=${{ env.HELM_RELEASE }}
+
+  smoke-tests:
+    name: Smoke Tests
+    runs-on: ubuntu-latest
+    needs: helm-deploy
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/github-actions-eks-dev
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Update kubeconfig
+        run: aws eks update-kubeconfig --name ${{ env.EKS_CLUSTER }} --region ${{ env.AWS_REGION }}
+
+      - name: Run Smoke Tests
+        run: |
+          APP_URL=$(kubectl get ingress ${{ env.HELM_RELEASE }} -n ${{ env.NAMESPACE }} \
+            -o jsonpath='{.status.loadBalancer.ingress[0].hostname}' 2>/dev/null || echo "")
+
+          if [ -n "$APP_URL" ]; then
+            echo "Testing health endpoint: http://$APP_URL/health"
+            curl -f --retry 5 --retry-delay 5 "http://$APP_URL/health" || exit 1
+            echo "✅ Health check passed"
+          else
+            echo "Using port-forward for smoke test..."
+            kubectl port-forward svc/${{ env.HELM_RELEASE }} 8080:80 -n ${{ env.NAMESPACE }} &
+            sleep 5
+            curl -f http://localhost:8080/health && echo "✅ Health check passed"
+          fi
+
+  notify:
+    name: Notify Deployment Result
+    runs-on: ubuntu-latest
+    needs: [helm-deploy, smoke-tests]
+    if: always()
+    steps:
+      - name: Notify Slack
+        uses: slackapi/slack-github-action@v1.26.0
+        with:
+          channel-id: ${{ secrets.SLACK_DEVOPS_CHANNEL }}
+          payload: |
+            {
+              "text": "${{ (needs.helm-deploy.result == 'success' && needs.smoke-tests.result == 'success') && '✅' || '❌' }} Dev Deployment ${{ (needs.helm-deploy.result == 'success' && needs.smoke-tests.result == 'success') && 'succeeded' || 'failed' }}",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "${{ (needs.helm-deploy.result == 'success' && needs.smoke-tests.result == 'success') && '✅' || '❌' }} *Dev Deployment ${{ (needs.helm-deploy.result == 'success' && needs.smoke-tests.result == 'success') && 'Succeeded' || 'Failed' }}*\nCommit: `${{ github.sha }}`\nBy: ${{ github.actor }}"
+                  }
+                }
+              ]
+            }
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}

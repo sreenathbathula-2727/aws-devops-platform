@@ -1,0 +1,84 @@
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: devops-platform
+  namespace: argocd
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  description: AWS DevOps Platform — Charles Schwab Engineering
+
+  sourceRepos:
+    - https://github.com/SreenathBathula/aws-devops-platform.git
+    - https://charts.bitnami.com/bitnami
+    - https://prometheus-community.github.io/helm-charts
+    - https://grafana.github.io/helm-charts
+
+  destinations:
+    - namespace: app
+      server: https://kubernetes.default.svc  # dev cluster
+    - namespace: app
+      server: https://staging-eks-cluster.example.com
+    - namespace: app
+      server: https://prod-eks-cluster.example.com
+    - namespace: monitoring
+      server: "*"
+    - namespace: kube-system
+      server: "*"
+
+  clusterResourceWhitelist:
+    - group: ""
+      kind: Namespace
+    - group: "rbac.authorization.k8s.io"
+      kind: ClusterRole
+    - group: "rbac.authorization.k8s.io"
+      kind: ClusterRoleBinding
+
+  namespaceResourceWhitelist:
+    - group: "apps"
+      kind: "*"
+    - group: ""
+      kind: "*"
+    - group: "autoscaling"
+      kind: "*"
+    - group: "networking.k8s.io"
+      kind: "*"
+    - group: "policy"
+      kind: PodDisruptionBudget
+    - group: "argoproj.io"
+      kind: "*"
+
+  namespaceResourceBlacklist:
+    - group: ""
+      kind: ResourceQuota
+    - group: ""
+      kind: LimitRange
+
+  roles:
+    - name: dev-deployer
+      description: Dev environment deployment role
+      policies:
+        - p, proj:devops-platform:dev-deployer, applications, get, devops-platform/*, allow
+        - p, proj:devops-platform:dev-deployer, applications, sync, devops-platform/app-dev, allow
+      groups:
+        - devops-team
+
+    - name: prod-deployer
+      description: Production deployment role (restricted)
+      policies:
+        - p, proj:devops-platform:prod-deployer, applications, get, devops-platform/*, allow
+        - p, proj:devops-platform:prod-deployer, applications, sync, devops-platform/app-prod, allow
+      groups:
+        - senior-devops-team
+
+  syncWindows:
+    - kind: deny
+      schedule: "0 22 * * 1-4"  # No deployments Mon-Thu after 10pm EST
+      duration: 8h
+      applications:
+        - app-prod
+    - kind: deny
+      schedule: "0 0 * * 5"  # Deployment freeze Fri midnight through weekend
+      duration: 60h
+      applications:
+        - app-prod
